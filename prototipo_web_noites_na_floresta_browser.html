@@ -1,0 +1,391 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Noites na Floresta (Protótipo Browser)</title>
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #000; font-family: system-ui, Arial, sans-serif; }
+    #ui { position: fixed; top: 12px; left: 12px; color: #fff; z-index: 10; user-select: none; }
+    #bars { display: grid; grid-template-columns: 80px 240px; gap: 6px 10px; align-items: center; }
+    .label { font-size: 12px; opacity: 0.85; }
+    .bar { width: 240px; height: 10px; background: rgba(255,255,255,0.15); border-radius: 999px; overflow: hidden; }
+    .fill { height: 100%; width: 100%; background: linear-gradient(90deg,#2ecc71,#f1c40f,#e67e22,#e74c3c); transform-origin: left; }
+    #msgs { margin-top: 8px; font-size: 12px; opacity: 0.9; max-width: 380px; }
+    #help { position: fixed; bottom: 12px; left: 12px; color: #fff; font-size: 12px; opacity: 0.8; line-height: 1.4; width: min(92vw, 560px); }
+    #centerTip { position: fixed; top: 50%; left: 50%; transform: translate(-50%,-50%); color: #fff; opacity: 0.85; text-align: center; font-size: 14px; }
+    #overlay { position: fixed; inset: 0; background: radial-gradient(ellipse at center, rgba(0,0,0,0) 40%, rgba(0,0,0,0.5) 75%); pointer-events: none; }
+  </style>
+</head>
+<body>
+  <div id="ui">
+    <div id="bars">
+      <div class="label">Vida</div><div class="bar"><div id="hp" class="fill"></div></div>
+      <div class="label">Fome</div><div class="bar"><div id="hunger" class="fill"></div></div>
+      <div class="label">Sede</div><div class="bar"><div id="thirst" class="fill"></div></div>
+      <div class="label">Energia</div><div class="bar"><div id="stamina" class="fill"></div></div>
+      <div class="label">Noite</div><div class="bar"><div id="night" class="fill" style="background:#3498db"></div></div>
+    </div>
+    <div id="msgs"></div>
+  </div>
+  <div id="help">
+    <b>Controles:</b> Clique para capturar o mouse. WASD = mover, SHIFT = correr, Espaço = pular, E = interagir (coletar/usar), F = lanterna, R = adicionar madeira à fogueira.<br/>
+    Objetivo: sobreviva às noites, mantenha a fogueira acesa, colete gravetos (madeira) e evite a criatura.
+  </div>
+  <div id="centerTip">Clique para começar</div>
+  <div id="overlay"></div>
+
+  <script type="module">
+    // ====== Imports Three.js (via CDN) ======
+    import * as THREE from "https://unpkg.com/three@0.161.0/build/three.module.js";
+    import { PointerLockControls } from "https://unpkg.com/three@0.161.0/examples/jsm/controls/PointerLockControls.js";
+
+    // ====== Simple RNG helper ======
+    const rand = (min, max) => Math.random() * (max - min) + min;
+
+    // ====== Scene / Renderer / Camera ======
+    const renderer = new THREE.WebGLRenderer({ antialias: true });
+    renderer.setSize(window.innerWidth, window.innerHeight);
+    renderer.shadowMap.enabled = true;
+    document.body.appendChild(renderer.domElement);
+
+    const scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x0a0f12, 0.012);
+
+    const camera = new THREE.PerspectiveCamera(80, window.innerWidth / window.innerHeight, 0.1, 1000);
+
+    // ====== Lights (Sun/Moon) ======
+    const ambient = new THREE.AmbientLight(0x8899aa, 0.2);
+    scene.add(ambient);
+
+    const sun = new THREE.DirectionalLight(0xffffff, 0.8);
+    sun.position.set(50, 80, 20);
+    sun.castShadow = true;
+    scene.add(sun);
+
+    // Player flashlight
+    const flashlight = new THREE.SpotLight(0xffffff, 0.0, 35, Math.PI/7, 0.4, 1.5);
+    flashlight.target.position.set(0,0,-1);
+    camera.add(flashlight);
+    camera.add(flashlight.target);
+    scene.add(camera);
+
+    // ====== Floor (forest ground) ======
+    const groundGeo = new THREE.PlaneGeometry(1000, 1000, 64, 64);
+    const groundMat = new THREE.MeshStandardMaterial({ color: 0x22311f, roughness: 1.0, metalness: 0 });
+    const ground = new THREE.Mesh(groundGeo, groundMat);
+    ground.rotation.x = -Math.PI/2;
+    ground.receiveShadow = true;
+    scene.add(ground);
+
+    // ====== Simple trees ======
+    const trees = new THREE.Group();
+    function spawnTree(x, z) {
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.4, 0.6, 6, 8), new THREE.MeshStandardMaterial({ color: 0x5b3a29 }));
+      const leaves = new THREE.Mesh(new THREE.ConeGeometry(2.8, 6, 12), new THREE.MeshStandardMaterial({ color: 0x234a2b }));
+      trunk.position.set(x, 3, z);
+      trunk.castShadow = true; trunk.receiveShadow = true;
+      leaves.position.set(x, 9, z);
+      leaves.castShadow = true; leaves.receiveShadow = true;
+      trees.add(trunk); trees.add(leaves);
+    }
+    for (let i=0;i<180;i++) spawnTree(rand(-180,180), rand(-180,180));
+    scene.add(trees);
+
+    // ====== Collectible sticks (wood) ======
+    const pickups = new THREE.Group();
+    const pickupGeo = new THREE.BoxGeometry(0.3, 0.2, 0.6);
+    const pickupMat = new THREE.MeshStandardMaterial({ color: 0x8e6e53 });
+    function spawnPickup() {
+      const m = new THREE.Mesh(pickupGeo, pickupMat);
+      m.castShadow = true; m.receiveShadow = true;
+      m.position.set(rand(-120,120), 0.1, rand(-120,120));
+      pickups.add(m);
+    }
+    for (let i=0;i<30;i++) spawnPickup();
+    scene.add(pickups);
+
+    // ====== Campfire (core mechanic) ======
+    const fireGroup = new THREE.Group();
+    const fireStones = new THREE.Mesh(new THREE.TorusGeometry(1.2, 0.3, 8, 16), new THREE.MeshStandardMaterial({ color: 0x666666 }));
+    fireStones.rotation.x = Math.PI/2;
+    fireStones.position.y = 0.25;
+    fireGroup.add(fireStones);
+
+    const fireLight = new THREE.PointLight(0xff8a3a, 0.0, 22, 2.0);
+    fireLight.position.y = 1.2;
+    fireLight.castShadow = true;
+    fireGroup.add(fireLight);
+
+    // flame sprite (simple emissive sphere)
+    const flame = new THREE.Mesh(new THREE.SphereGeometry(0.35, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff6a00 }));
+    flame.visible = false;
+    flame.position.y = 1.0;
+    fireGroup.add(flame);
+
+    fireGroup.position.set(0,0,0);
+    scene.add(fireGroup);
+
+    let fireFuel = 0; // in seconds of burn time
+    let fireLit = false;
+
+    function igniteFire() {
+      if (fireFuel <= 0) return;
+      fireLit = true;
+      fireLight.intensity = 2.3;
+      flame.visible = true;
+      msg("Fogueira acesa.");
+    }
+
+    function extinguishFire() {
+      fireLit = false;
+      fireLight.intensity = 0.0;
+      flame.visible = false;
+      msg("A fogueira se apagou.");
+    }
+
+    // ====== Enemy (creature that hates light) ======
+    const enemy = new THREE.Mesh(new THREE.SphereGeometry(0.9, 16, 16), new THREE.MeshStandardMaterial({ color: 0x9c1f1f, metalness:0.1, roughness:0.8 }));
+    enemy.castShadow = true; enemy.receiveShadow = true;
+    enemy.position.set(30, 0.9, 30);
+    scene.add(enemy);
+
+    // ====== Controls ======
+    const controls = new PointerLockControls(camera, document.body);
+    camera.position.set(0, 1.7, 6);
+
+    const centerTip = document.getElementById('centerTip');
+    document.body.addEventListener('click', ()=>{
+      if (!controls.isLocked) controls.lock();
+    });
+    controls.addEventListener('lock', ()=> centerTip.style.display = 'none');
+    controls.addEventListener('unlock', ()=> centerTip.style.display = 'block');
+
+    const keys = new Set();
+    window.addEventListener('keydown', (e)=> keys.add(e.code));
+    window.addEventListener('keyup', (e)=> keys.delete(e.code));
+
+    // ====== Player stats & UI ======
+    const hpEl = document.getElementById('hp');
+    const hungerEl = document.getElementById('hunger');
+    const thirstEl = document.getElementById('thirst');
+    const staminaEl = document.getElementById('stamina');
+    const nightEl = document.getElementById('night');
+    const msgsEl = document.getElementById('msgs');
+
+    const stats = { hp:100, hunger:100, thirst:100, stamina:100 };
+    let nightTimer = 0; // 0..1 progress of current night
+    let isNight = false;
+    let timeOfDay = 0; // 0..1 (0 = dawn, 0.5 = dusk, cycle length shorter)
+
+    let wood = 0; // inventory: wood sticks
+    let lanternOn = false;
+
+    function msg(t) {
+      const p = document.createElement('div');
+      p.textContent = t;
+      msgsEl.prepend(p);
+      while (msgsEl.children.length>7) msgsEl.removeChild(msgsEl.lastChild);
+    }
+
+    function updateBars() {
+      hpEl.style.transform = `scaleX(${stats.hp/100})`;
+      hungerEl.style.transform = `scaleX(${stats.hunger/100})`;
+      thirstEl.style.transform = `scaleX(${stats.thirst/100})`;
+      staminaEl.style.transform = `scaleX(${stats.stamina/100})`;
+      nightEl.style.transform = `scaleX(${nightTimer})`;
+    }
+
+    // ====== Day/Night cycle ======
+    const DAY_LEN = 60;  // seconds of day
+    const NIGHT_LEN = 40; // seconds of night
+    let worldClock = 0; // seconds within current phase
+
+    function setDayLighting() {
+      scene.background = new THREE.Color(0x223344);
+      ambient.intensity = 0.35;
+      sun.intensity = 0.85;
+      flashlight.intensity = lanternOn ? 0.0 : 0.0;
+    }
+    function setNightLighting() {
+      scene.background = new THREE.Color(0x020408);
+      ambient.intensity = 0.06;
+      sun.intensity = 0.02;
+      flashlight.intensity = lanternOn ? 2.3 : 0.0;
+    }
+
+    function toggleLantern() {
+      lanternOn = !lanternOn;
+      if (isNight) flashlight.intensity = lanternOn ? 2.3 : 0.0;
+      msg(lanternOn? "Lanterna ligada." : "Lanterna desligada.");
+    }
+
+    // ====== Interaction helpers ======
+    const tmpVec = new THREE.Vector3();
+    function distTo(obj) { return camera.position.distanceTo(obj.position); }
+
+    function tryPickupNearby() {
+      let picked = false;
+      pickups.children.forEach((m)=>{
+        if (!picked && camera.position.distanceTo(m.position) < 2.0) {
+          wood += 1;
+          pickups.remove(m);
+          msg("Coletou graveto. Madeira: "+wood);
+          picked = true;
+        }
+      });
+    }
+
+    function tryInteractFire() {
+      const d = distTo(fireGroup);
+      if (d < 3.0) {
+        if (!fireLit && fireFuel>0) { igniteFire(); return; }
+        if (!fireLit && fireFuel<=0) { msg("Sem combustível. Aperte R para adicionar madeira."); return; }
+        if (fireLit) { msg("A fogueira já está acesa."); }
+      } else {
+        msg("Chegue mais perto da fogueira.");
+      }
+    }
+
+    function addFuel() {
+      if (wood<=0) { msg("Você não tem madeira."); return; }
+      if (distTo(fireGroup) > 3.2) { msg("Aproxime-se da fogueira para abastecer."); return; }
+      const added = Math.min(wood, 3);
+      wood -= added;
+      fireFuel += added * 20; // 20s por graveto
+      msg(`Adicionou ${added} madeira. Combustível: ${Math.round(fireFuel)}s`);
+      if (!fireLit) igniteFire();
+    }
+
+    // ====== Enemy behavior ======
+    function updateEnemy(dt) {
+      // At night, enemy hunts player; avoids bright light/fog.
+      const toPlayer = tmpVec.copy(camera.position).sub(enemy.position);
+      const dist = toPlayer.length();
+      toPlayer.normalize();
+      let speed = isNight ? 3.0 : 0.6;
+      // avoid strong light zones
+      const inFireLight = distTo(fireGroup) < 10 && fireLit;
+      const inFlash = lanternOn && isNight && dist < 8;
+      if (inFireLight || inFlash) {
+        // retreat slightly
+        enemy.position.addScaledVector(toPlayer, -speed*dt);
+      } else {
+        // chase at night, wander by day
+        enemy.position.addScaledVector(toPlayer, speed*dt*(isNight?1:0.2));
+      }
+      // simple damage if touches player at night and not protected by fire light
+      if (isNight && dist < 1.6 && !(inFireLight || inFlash)) {
+        stats.hp = Math.max(0, stats.hp - 25*dt);
+      }
+    }
+
+    // ====== Movement ======
+    const velocity = new THREE.Vector3();
+    const direction = new THREE.Vector3();
+    let canJump = true;
+    let onGround = true;
+
+    const raycaster = new THREE.Raycaster();
+
+    function move(dt){
+      // ground check
+      raycaster.set(camera.position, new THREE.Vector3(0,-1,0));
+      const intersects = raycaster.intersectObject(ground);
+      onGround = intersects.length>0 && intersects[0].distance < 1.8;
+
+      direction.z = Number(keys.has('KeyW')) - Number(keys.has('KeyS'));
+      direction.x = Number(keys.has('KeyD')) - Number(keys.has('KeyA'));
+      direction.normalize();
+
+      const running = keys.has('ShiftLeft') || keys.has('ShiftRight');
+      const baseSpeed = running && stats.stamina>10 ? 7.0 : 4.0;
+
+      if (running && direction.lengthSq()>0.01) stats.stamina = Math.max(0, stats.stamina - 18*dt); else stats.stamina = Math.min(100, stats.stamina + 12*dt);
+
+      // apply movement in camera space
+      const forward = new THREE.Vector3();
+      camera.getWorldDirection(forward); forward.y = 0; forward.normalize();
+      const right = new THREE.Vector3().crossVectors(forward, new THREE.Vector3(0,1,0)).negate();
+      const moveVec = new THREE.Vector3().addScaledVector(forward, direction.z).addScaledVector(right, direction.x).normalize().multiplyScalar(baseSpeed*dt);
+      camera.position.add(moveVec);
+
+      // jump
+      if (keys.has('Space') && canJump && onGround) { velocity.y = 6.5; canJump=false; }
+      velocity.y += -14.5*dt; // gravity
+      camera.position.y += velocity.y*dt;
+      if (camera.position.y < 1.7) { velocity.y = 0; camera.position.y = 1.7; canJump=true; }
+    }
+
+    // ====== Input interactions ======
+    window.addEventListener('keydown', (e)=>{
+      if (e.code==='KeyF') toggleLantern();
+      if (e.code==='KeyE') {
+        // try pickup then fire
+        tryPickupNearby();
+        tryInteractFire();
+      }
+      if (e.code==='KeyR') addFuel();
+    });
+
+    // ====== Game loop ======
+    let last = performance.now();
+    function loop(now){
+      const dt = Math.min(0.05, (now-last)/1000); last = now;
+
+      // phase timer
+      worldClock += dt;
+      if (!isNight) {
+        // Day phase
+        if (worldClock >= DAY_LEN) { isNight = true; worldClock = 0; nightTimer = 0; setNightLighting(); msg("A noite caiu. A criatura está à espreita..."); }
+      } else {
+        nightTimer = Math.min(1, worldClock / NIGHT_LEN);
+        if (worldClock >= NIGHT_LEN) { isNight = false; worldClock = 0; nightTimer = 0; setDayLighting(); msg("Amanheceu. Explore e colete recursos."); }
+      }
+
+      // fire fuel
+      if (fireLit) {
+        // subtle flicker
+        fireLight.intensity = 2.1 + Math.sin(now*0.02)*0.3;
+        fireFuel -= dt;
+        if (fireFuel<=0) { fireFuel=0; extinguishFire(); }
+      }
+
+      // basic needs drain
+      stats.hunger = Math.max(0, stats.hunger - 0.5*dt);
+      stats.thirst = Math.max(0, stats.thirst - 0.8*dt);
+      if (stats.hunger<=0 || stats.thirst<=0) stats.hp = Math.max(0, stats.hp - 4*dt);
+
+      // warmth near fire at night
+      if (isNight && fireLit && distTo(fireGroup) < 6) {
+        stats.hp = Math.min(100, stats.hp + 2*dt);
+      }
+
+      // game over check
+      if (stats.hp<=0) {
+        centerTip.innerHTML = 'Você morreu. Recarregue a página para tentar de novo.';
+        controls.unlock();
+        return; // stop updating (simple)
+      }
+
+      move(dt);
+      updateEnemy(dt);
+      updateBars();
+
+      renderer.render(scene, camera);
+      requestAnimationFrame(loop);
+    }
+
+    setDayLighting();
+    msg("Colete gravetos (blocos marrons) com E. Abasteça (R) e acenda a fogueira.");
+    requestAnimationFrame(loop);
+
+    // Handle resize
+    window.addEventListener('resize', ()=>{
+      camera.aspect = window.innerWidth / window.innerHeight;
+      camera.updateProjectionMatrix();
+      renderer.setSize(window.innerWidth, window.innerHeight);
+    });
+  </script>
+</body>
+</html>
